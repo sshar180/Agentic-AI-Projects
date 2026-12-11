@@ -1,10 +1,7 @@
 import json
 import logging
-import sqlite3
 
 from openai import OpenAI
-
-from pydantic import ValidationError
 
 from agent import Agent
 
@@ -13,18 +10,16 @@ from config import (
     MAX_ITERATIONS
 )
 
-from tools import (
-    TOOL_REGISTRY,
-    DatasetInput
-)
+from tool_registry import ToolRegistry
 
+from tool_executor import ToolExecutor
 
 logger = logging.getLogger(__name__)
 
 
 class AgentRuntime:
 
-    def __init__(self):
+    def __init__(self, registry: ToolRegistry):
 
         self.client = OpenAI(
             timeout=60.0,
@@ -34,6 +29,10 @@ class AgentRuntime:
         self.model = OPENAI_MODEL
 
         self.max_iterations = MAX_ITERATIONS
+
+        self.tool_executor = ToolExecutor(
+            registry
+        )
 
 
     def call_model(
@@ -64,81 +63,24 @@ class AgentRuntime:
         )
 
         return response
-    
-    # This is From the runtime harness layer 
-    # tool_call Tool call object returned by the LLM
+
     def execute_tool(self, agent: Agent, tool_call):
 
-        """
-        tool_call is the LLM response which may look like 
-        {
-            "type": "function_call",
-            "name": "inspect_orders",
-            "arguments": "{\"dataset\":\"orders\"}",
-            "call_id": "call_123"
-        }
-
-        Question : Where do we define the function tool call response schema?
-        Answer: OPENAI has its own. 
-        """
-        tool_name = tool_call.name
-
-        # Here we are extrating only the name from each dictionary and creating a Set. {} -> SET
         allowed_tools = {
             tool["name"]
             for tool in agent.tools
         }
 
-        if (
-            tool_name not in allowed_tools
-            or tool_name not in TOOL_REGISTRY
-        ):
-            return {
-                "ok": False,
-                "error": "Tool is not authorized"
-            }
+        return self.tool_executor.execute(
 
-        try:
-            # IMPORTANT: VALIDATING ARGUMENT AGAIN
-            # NEVER ASSUME THE RESPONSE WHICH LLM GAVE IS CORRCT, always validate. 
-            arguments = DatasetInput.model_validate_json(
-                tool_call.arguments
-            )
+            name=tool_call.name,
 
-            function = TOOL_REGISTRY[tool_name]
+            raw_arguments=tool_call.arguments,
 
-            result = function(
-                **arguments.model_dump()
-            )
+            allowed_tools=allowed_tools
 
-            return result
-
-        except ValidationError as error:
-
-            return {
-                "ok": False,
-                "error": "Validation failed",
-                "details": error.errors(
-                    include_input=False,
-                    include_context=False,
-                    include_url=False
-                )
-            }
-
-        except (
-            OSError,
-            sqlite3.Error,
-            ValueError
-        ) as error:
-
-            logger.exception("Tool execution failed")
-
-            return {
-                "ok": False,
-                "error": type(error).__name__,
-                "message": "Unable to complete operation"
-            }
-
+        )
+    
     def run(self, agent: Agent, goal: str):
 
         # 1. Initialize agent state
@@ -241,10 +183,15 @@ class AgentRuntime:
                         is True
                     )
 
+                # logger.info(
+                #     "Observation: %s",
+                #     observation
+                # )
                 logger.info(
-                    "Observation: %s",
-                    observation
-                )
+                    "Tool %s completed: ok=%s",
+                    tool_call.name,
+                    observation.get("ok")
+                    )
 
                 # 9. Add observation to context
 

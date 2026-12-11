@@ -1,5 +1,7 @@
 import csv
 import sqlite3
+import httpx
+from tool_registry import ToolRegistry, ToolExecutionError
 
 from contextlib import closing 
 
@@ -23,6 +25,43 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from config import DATASETS, DB_PATH
 
+TOOL_REGISTRY = ToolRegistry()
+
+"""Chapter 2"""
+
+class ToolOutput(BaseModel):
+
+    model_config = ConfigDict( extra="forbid", strict=True)
+
+    ok: bool
+
+    message: str
+
+
+class InspectOrdersOutput(ToolOutput):
+
+    dataset: str
+
+    valid_records: int = Field(ge=0)
+
+    total_amount_cents: int = Field(ge=0)
+
+
+class ImportOrdersOutput(ToolOutput):
+
+    records_processed: int = Field(ge=0)
+
+
+class VerifyImportOutput(ToolOutput):
+
+    expected_records: int = Field(ge=0)
+
+    actual_records: int | None
+
+    verified: bool
+
+
+
 #Below is the dataset Input class. 
 
 class DatasetInput(BaseModel):
@@ -41,7 +80,7 @@ class DatasetInput(BaseModel):
 
     dataset: Literal["orders"]
 
-#Below is the Order Class. 
+#Below is the Order Class model. 
 class Order(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
@@ -85,6 +124,16 @@ def read_orders(dataset: str) -> list[Order]:
     return orders
 
 #Validating the CSV order data 
+@TOOL_REGISTRY.tool(
+    name="inspect_orders",
+    description=(
+        "Read and validate the order dataset "
+        "before importing."
+    ),
+    input_schema=DatasetInput,
+    output_schema=InspectOrdersOutput,
+    effect="read"
+)
 def inspect_orders(dataset: str) -> dict:
 
     orders = read_orders(dataset) # above method to get the csv path and then reading it. 
@@ -99,7 +148,17 @@ def inspect_orders(dataset: str) -> dict:
         "message": "Dataset validation passed"
     }
 
-
+@TOOL_REGISTRY.tool(
+    name="import_orders",
+    description=(
+        "Import validated orders into the database. "
+        "Use after inspecting the dataset."
+    ),
+    input_schema=DatasetInput,
+    output_schema=ImportOrdersOutput,
+    effect="write",
+    requires_approval=False
+)
 def import_orders(dataset: str) -> dict:
 
     orders = read_orders(dataset)
@@ -145,6 +204,18 @@ def import_orders(dataset: str) -> dict:
         "message": "Database import committed"
     }
 
+
+
+@TOOL_REGISTRY.tool(
+    name="verify_import",
+    description=(
+        "Compare source orders with database records "
+        "after an import."
+    ),
+    input_schema=DatasetInput,
+    output_schema=VerifyImportOutput,
+    effect="read"
+)
 def verify_import(dataset: str) -> dict:
 
     orders = read_orders(dataset)
@@ -159,8 +230,12 @@ def verify_import(dataset: str) -> dict:
     ])
 
     if not DB_PATH.exists():
+
         return {
             "ok": False,
+            "expected_records": len(expected),
+            "actual_records": None,
+            "verified": False,
             "message": "Database does not exist"
         }
 
@@ -186,71 +261,248 @@ def verify_import(dataset: str) -> dict:
         )
     }
 
-"""Below three are connecting our python function to our LLM, and the agent harness"""
 
-# Tool Registry Consumer will be Harness, which python function to execute 
-"""Important, here we'll be using dynamic function disptch for implement it
+class OrderSummaryInput(DatasetInput):
 
->> In Python, functions are first-class objects. You can assign them to variables, pass them as arguments and store them in collections.
-
-->function = TOOL_REGISTRY["inspect_orders"]
--> result = function(dataset="orders")
-
-result = inspect_orders(dataset="orders")
-
-
-Step1-> LLM response "import_orders" -> function = TOOL_REGISTRY["import_orders"] -> Function Execution (function(dataset="orders"))
-
-
-"""
-TOOL_REGISTRY = {
-    "inspect_orders": inspect_orders,
-    "import_orders": import_orders,
-    "verify_import": verify_import
-}
-
-
-# This tells what each tool does and when to do it. 
-"""Why we need tool description this is because, LLM cant see the internal python implementation of your tools. It relies on tool names, 
-descriptions and parameters schemas to decide which tool to request. 
-"""
-TOOL_DESCRIPTIONS = {
-    "inspect_orders": (
-        "Read and validate an order dataset. "
-        "Check its data quality before importing."
-    ),
-
-    "import_orders": (
-        "Import validated orders into the database. "
-        "Use after inspecting the dataset."
-    ),
-
-    "verify_import": (
-        "Compare source orders with database records. "
-        "Use after importing to verify correctness."
+    status: Literal[
+        "all",
+        "completed",
+        "pending"
+    ] = Field(
+        description="Filter orders by status"
     )
-}
 
-#This is what we sends to the llm, looping through the "TOOL_REGISTRY", setting it up in a way that we can send the 
-# 1. Parametes for that tool.
-# 2. Description of that tool. 
-TOOL_DEFINITIONS = [
-    {
-        "type": "function",
-        "name": name,
-        "description": TOOL_DESCRIPTIONS[name],
-        "parameters": DatasetInput.model_json_schema(),
-        "strict": True
+
+class OrderSummaryOutput(ToolOutput):
+
+    status: str
+
+    order_count: int = Field(ge=0)
+
+    total_amount_cents: int = Field(ge=0)
+
+@TOOL_REGISTRY.tool(
+    name="get_order_summary",
+    description=(
+        "Calculate order count and total amount "
+        "from the source dataset, optionally "
+        "filtering by order status. "
+        "Use status='all' for all orders."
+    ),
+    input_schema=OrderSummaryInput,
+    output_schema=OrderSummaryOutput,
+    effect="read"
+)
+def get_order_summary(
+    dataset: str,
+    status: str
+) -> dict:
+
+    orders = read_orders(dataset)
+
+    selected_orders = [
+        order
+        for order in orders
+        if status == "all"
+        or order.status == status
+    ]
+
+    return {
+        "ok": True,
+        "status": status,
+        "order_count": len(selected_orders),
+        "total_amount_cents": sum(
+            order.amount_cents
+            for order in selected_orders
+        ),
+        "message": "Order summary generated"
     }
-    for name in TOOL_REGISTRY
-]
+
+# External REST API tools using HTTPX
+
+class CustomerInput(BaseModel):
+
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: int = Field(
+        ge=1,
+        le=10
+    )
 
 
-# if __name__ == "__main__":
-#     print("Testing tools...")
+class CustomerOutput(ToolOutput):
 
-#     orders = read_orders("orders")
-#     print(orders)
+    customer_id: int
 
-#     result = inspect_orders("orders")
-#     print(result)
+    name: str
+
+def fetch_demo_customer(
+    customer_id: int,
+    client: httpx.Client
+) -> dict:
+
+    url = (
+        "https://jsonplaceholder.typicode.com"
+        f"/users/{customer_id}"
+    )
+
+    try:
+
+        response = client.get(url)
+
+        response.raise_for_status()
+
+        data = response.json()
+
+    except httpx.TimeoutException:
+
+        raise ToolExecutionError(
+            "UPSTREAM_TIMEOUT",
+            "Customer service timed out"
+        )
+
+    except httpx.HTTPStatusError:
+
+        raise ToolExecutionError(
+            "UPSTREAM_HTTP_ERROR",
+            "Customer service returned an HTTP error"
+        )
+
+    except httpx.RequestError:
+
+        raise ToolExecutionError(
+            "UPSTREAM_UNAVAILABLE",
+            "Unable to contact customer service"
+        )
+
+    except ValueError:
+
+        raise ToolExecutionError(
+            "INVALID_UPSTREAM_RESPONSE",
+            "Customer service returned invalid JSON"
+        )
+
+
+    if (
+        not isinstance(data, dict)
+        or data.get("id") != customer_id
+        or not isinstance(data.get("name"), str)
+    ):
+
+        raise ToolExecutionError(
+            "INVALID_UPSTREAM_RESPONSE",
+            "Unexpected customer response"
+        )
+
+    return {
+        "ok": True,
+        "customer_id": data["id"],
+        "name": data["name"],
+        "message": "Demo customer retrieved"
+    }
+
+@TOOL_REGISTRY.tool(
+    name="get_demo_customer",
+    description=(
+        "Retrieve a fictitious customer from the "
+        "demo customer service using a customer ID "
+        "between 1 and 10. This is test data."
+    ),
+    input_schema=CustomerInput,
+    output_schema=CustomerOutput,
+    effect="read"
+)
+def get_demo_customer(customer_id: int) -> dict:
+
+    with httpx.Client(
+        timeout=5.0,
+        follow_redirects=False
+    ) as client:
+
+        return fetch_demo_customer(
+            customer_id,
+            client
+        )
+
+
+
+
+"""Chapter One Code, 
+TOOL_REGISTRY = {...}
+
+TOOL_DESCRIPTIONS = {...}
+
+TOOL_DEFINITIONS = [...]
+"""
+
+
+# """Below three are connecting our python function to our LLM, and the agent harness"""
+
+# # Tool Registry Consumer will be Harness, which python function to execute 
+# """Important, here we'll be using dynamic function disptch for implement it
+
+# >> In Python, functions are first-class objects. You can assign them to variables, pass them as arguments and store them in collections.
+
+# ->function = TOOL_REGISTRY["inspect_orders"]
+# -> result = function(dataset="orders")
+
+# result = inspect_orders(dataset="orders")
+
+
+# Step1-> LLM response "import_orders" -> function = TOOL_REGISTRY["import_orders"] -> Function Execution (function(dataset="orders"))
+
+
+# """
+# TOOL_REGISTRY = {
+#     "inspect_orders": inspect_orders,
+#     "import_orders": import_orders,
+#     "verify_import": verify_import
+# }
+
+
+# # This tells what each tool does and when to do it. 
+# """Why we need tool description this is because, LLM cant see the internal python implementation of your tools. It relies on tool names, 
+# descriptions and parameters schemas to decide which tool to request. 
+# """
+# TOOL_DESCRIPTIONS = {
+#     "inspect_orders": (
+#         "Read and validate an order dataset. "
+#         "Check its data quality before importing."
+#     ),
+
+#     "import_orders": (
+#         "Import validated orders into the database. "
+#         "Use after inspecting the dataset."
+#     ),
+
+#     "verify_import": (
+#         "Compare source orders with database records. "
+#         "Use after importing to verify correctness."
+#     )
+# }
+
+# #This is what we sends to the llm, looping through the "TOOL_REGISTRY", setting it up in a way that we can send the 
+# # 1. Parametes for that tool.
+# # 2. Description of that tool. 
+# TOOL_DEFINITIONS = [
+#     {
+#         "type": "function",
+#         "name": name,
+#         "description": TOOL_DESCRIPTIONS[name],
+#         "parameters": DatasetInput.model_json_schema(),
+#         "strict": True
+#     }
+#     for name in TOOL_REGISTRY
+# ]
+
+
+# # if __name__ == "__main__":
+# #     print("Testing tools...")
+
+# #     orders = read_orders("orders")
+# #     print(orders)
+
+# #     result = inspect_orders("orders")
+# #     print(result)
+
+
