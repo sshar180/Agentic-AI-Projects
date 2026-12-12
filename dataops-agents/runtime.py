@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 class AgentRuntime:
 
+    # In this Agent Harness all 3 are ready, model, and Tool Executor 
     def __init__(self, registry: ToolRegistry):
 
         self.client = OpenAI(

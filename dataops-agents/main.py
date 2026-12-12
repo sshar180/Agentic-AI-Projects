@@ -3,6 +3,9 @@ import logging
 
 from agent import dataops_agent
 from runtime import AgentRuntime
+import httpx
+
+from tool_registry import ToolExecutionError
 from tools import TOOL_REGISTRY
 
 
@@ -16,9 +19,9 @@ def main():
 
     goal = """
     Import the orders dataset into the database.
-
-    Validate the data before importing.
-    Verify the database after importing.
+    Validate the dataset before importing.
+    Verify database records after importing.
+    After successful verification, calculate the number and total amount of completed orders.
     Provide a final execution summary.
     """
 
